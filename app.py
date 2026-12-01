@@ -3,9 +3,13 @@ import pandas as pd
 import penaltyblog as pb
 import numpy as np
 from scipy.stats import poisson
-from datetime import datetime
+from datetime import datetime, timedelta
 from strikerapi import Client, APIError
-import json
+import requests
+import io
+import difflib
+import re
+import unicodedata
 
 # --- CALCOLO DINAMICO DELLA STAGIONE ---
 anno_corrente = datetime.now().year
@@ -17,7 +21,7 @@ st.set_page_config(page_title="Calcio Betting Model 2026", page_icon="⚽", layo
 # --- BARRA LATERALE (SIDEBAR) ---
 st.sidebar.header("⚙️ Impostazioni API")
 api_key = st.sidebar.text_input("StrikerAPI Key", type="password", help="Inserisci la chiave gratuita di StrikerAPI.")
-st.sidebar.info("Il calendario è gratuito. Le probabilità dei giocatori costano 20 crediti a partita.")
+st.sidebar.info("Calendario gratis da football-data. 20 crediti per analizzare i giocatori di una partita.")
 
 st.sidebar.header("🏆 Campionato")
 campionato = st.sidebar.selectbox(
@@ -51,28 +55,56 @@ squadre_to_codice = {
     "Paris SG": "PSG", "Marseille": "OM", "Lyon": "OL", "Monaco": "ASM", "Lille": "LOSC"
 }
 
-# --- DATI MODELLO E CALENDARIO ---
-@st.cache_data
-def carica_dati(lega_fd, stagione_codice):
-    stagione_prec = f"{int(stagione_codice[:2])-1:02d}{int(stagione_codice[2:])-1:02d}"
+# --- FUNZIONI DI SUPPORTO PER I NOMI ---
+def normalizza_nome(nome):
+    nome = unicodedata.normalize("NFKD", str(nome)).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9 ]", " ", nome).strip()
+
+def match_nomi(nome_fd, lista_nomi_striker):
+    """Trova il nome StrikerAPI più simile al nome di football-data"""
+    nome_fd_norm = normalizza_nome(nome_fd)
+    migliore, punteggio_max = nome_fd, 0.0
+    for nome_s in lista_nomi_striker:
+        nome_s_norm = normalizza_nome(nome_s)
+        punteggio = difflib.SequenceMatcher(None, nome_fd_norm, nome_s_norm).ratio()
+        if nome_fd_norm in nome_s_norm or nome_s_norm in nome_fd_norm:
+            punteggio += 0.2 # Bonus se uno contiene l'altro
+        if punteggio > punteggio_max:
+            migliore, punteggio_max = nome_s, punteggio
+    return migliore
+
+# --- DOWNLOAD DATI GRATUITI (FOOTBALL-DATA) ---
+@st.cache_data(ttl=3600)
+def carica_dati_gratuiti(lega_fd, stagione_codice):
     url_corrente = f"https://www.football-data.co.uk/mmz4281/{stagione_codice}/{lega_fd}.csv"
-    url_precedente = f"https://www.football-data.co.uk/mmz4281/{stagione_prec}/{lega_fd}.csv"
+    url_precedente = f"https://www.football-data.co.uk/mmz4281/2324/{lega_fd}.csv"
     
+    # Dati storici per il modello
     try:
         df_corrente = pd.read_csv(url_corrente)
+    except:
+        df_corrente = pd.DataFrame()
+        
+    try:
         df_precedente = pd.read_csv(url_precedente)
+    except:
+        df_precedente = pd.DataFrame()
         
-        # Dataset per il modello (solo partite giocate)
-        data_giocate = pd.concat([df_precedente, df_corrente]).dropna(subset=["FTHG", "FTAG"])
+    data_giocate = pd.concat([df_precedente, df_corrente]).dropna(subset=["FTHG", "FTAG"])
+    
+    # Fixtures (partite future)
+    fx_url = "https://www.football-data.co.uk/fixtures.csv"
+    res = requests.get(fx_url)
+    if res.status_code == 200:
+        df_fx = pd.read_csv(io.StringIO(res.text))
+        df_fx = df_fx[df_fx['Div'] == lega_fd].copy()
+        # Formattiamo la data per unirla facilmente
+        if 'Date' in df_fx.columns:
+            df_fx['Date'] = pd.to_datetime(df_fx['Date'], dayfirst=True, errors='coerce')
+    else:
+        df_fx = pd.DataFrame()
         
-        # Dataset per il calendario (solo partite future)
-        # Le partite future hanno FTHG vuoto (NaN)
-        df_future = df_corrente[df_corrente['FTHG'].isna()].copy()
-        
-        return data_giocate, df_future
-    except Exception as e:
-        st.error(f"Errore nel download dei dati: {e}")
-        return pd.DataFrame(), pd.DataFrame()
+    return data_giocate, df_fx
 
 @st.cache_resource
 def allena_modello(data_giocate):
@@ -83,13 +115,31 @@ def allena_modello(data_giocate):
     model.fit()
     return model
 
-# --- FUNZIONI PER STRIKERAPI ---
+# --- FUNZIONI STRIKERAPI ---
+@st.cache_data(show_spinner=False, ttl=86400) 
+def get_striker_schedule(api_key, lega_striker):
+    """Scarica TUTTI i game_id di StrikerAPI (costo: 2 crediti, in cache 24h)"""
+    if not api_key: return {}
+    try:
+        client = Client(api_key=api_key)
+        schedule = client.get_schedule(league=lega_striker)
+        mappatura = {}
+        # Creiamo un dizionario: "SquadraCasa-SquadraTrasferta" -> "game_id"
+        for game in schedule.get("games", []):
+            home = game.get("home_team", {}).get("name", "")
+            away = game.get("away_team", {}).get("name", "")
+            gid = game.get("game_id")
+            if home and away and gid:
+                mappatura[f"{home}_{away}"] = gid
+        return mappatura
+    except Exception as e:
+        return {}
+
 @st.cache_data(show_spinner=False, ttl=86400) 
 def get_player_shots_props(api_key, game_id, lega_striker):
     if not api_key: return "ERRORE: API Key mancante."
     try:
         client = Client(api_key=api_key)
-        # Due chiamate: Tiri e Tiri in Porta
         shots = client.get_prop_probabilities(game_id=game_id, market="player_shots", league=lega_striker)
         shots_on_target = client.get_prop_probabilities(game_id=game_id, market="player_shots_on_target", league=lega_striker)
         return {"shots": shots, "shots_on_target": shots_on_target}
@@ -120,29 +170,28 @@ def estrai_probabilita(props_data, mercato_nome):
 st.title(f"⚽ Pronostici Calcio Avanzati (Stagione {anno_corrente})")
 st.write(f"Stai analizzando: **{campionato}**")
 
-with st.spinner("Scaricamento dati e addestramento modello..."):
-    data_giocate, df_future = carica_dati(codice_lega_fd, codice_football_data)
+with st.spinner("Scaricamento dati gratuiti e addestramento modello..."):
+    data_giocate, df_fx = carica_dati_gratuiti(codice_lega_fd, codice_football_data)
     if data_giocate.empty:
+        st.error("Dati storici non trovati.")
         st.stop()
     model = allena_modello(data_giocate)
 
-# --- SEZIONE CALENDARIO (GRATIS) ---
-st.header("📅 Calendario Partite Future")
-st.write("Le partite sono estratte gratuitamente dal database di Football-Data.")
+# --- SEZIONE CALENDARIO ---
+st.header("📅 Calendario Partite Future (Gratis)")
+st.write("Le partite sono estratte da football-data.co.uk. I game_id di StrikerAPI vengono mappati in background per farti risparmiare crediti.")
 
-if df_future.empty:
-    st.warning("Nessuna partita futura trovata nel database per questa stagione.")
+if df_fx.empty:
+    st.warning("Nessuna partita futura trovata. Prova a cambiare campionato.")
 else:
-    # Creiamo una colonna per visualizzare la data in formato leggibile
-    df_future['Date'] = pd.to_datetime(df_future['Date'], format='%d/%m/%Y').dt.strftime('%d %b %Y')
-    df_future['Display'] = df_future['Date'] + " - " + df_future['HomeTeam'] + " vs " + df_future['AwayTeam']
-    
-    partita_selezionata = st.selectbox("Seleziona una partita futura", df_future['Display'].tolist())
+    # Prepariamo le opzioni per il menu a tendina
+    df_fx['Display'] = df_fx['Date'].dt.strftime('%d %b %Y') + " - " + df_fx['HomeTeam'] + " vs " + df_fx['AwayTeam']
+    partita_selezionata = st.selectbox("Seleziona una partita", df_fx['Display'].tolist())
     
     if partita_selezionata:
-        idx = df_future[df_future['Display'] == partita_selezionata].index[0]
-        casa_match = df_future.loc[idx, 'HomeTeam']
-        trasferta_match = df_future.loc[idx, 'AwayTeam']
+        idx = df_fx[df_fx['Display'] == partita_selezionata].index[0]
+        casa_match = df_fx.loc[idx, 'HomeTeam']
+        trasferta_match = df_fx.loc[idx, 'AwayTeam']
         
         st.divider()
         
@@ -150,7 +199,6 @@ else:
         st.header(f"Pronostico Base: {casa_match} vs {trasferta_match}")
         try:
             pred = model.predict(casa_match, trasferta_match)
-            
             c1, c2, c3 = st.columns(3)
             c1.metric("1 (Casa)", f"{pred.home_win:.1%}")
             c2.metric("X (Pareggio)", f"{pred.draw:.1%}")
@@ -158,36 +206,58 @@ else:
             c4, c5 = st.columns(2)
             c4.metric("Over 2.5", f"{pred.total_goals('over', 2.5):.1%}")
             c5.metric("Gol (BTTS Sì)", f"{pred.btts_yes:.1%}")
-            
-            st.divider()
-            
-            # --- SEZIONE GIOCATORI (STRIKERAPI) ---
-            st.header("👤 Probabilità Giocatori")
-            st.write("Seleziona i mercati da caricare. Costo: 20 crediti StrikerAPI.")
-            
-            if st.button("Carica Tiri e Tiri in Porta (Costo: 20 crediti)"):
-                with st.spinner("Interrogazione StrikerAPI..."):
-                    # Dobbiamo trovare il game_id. Poiché non lo abbiamo dal CSV, 
-                    # facciamo una chiamata a StrikerAPI per cercarlo (o usiamo un ID fittizio).
-                    # Per l'esempio, simuliamo che il game_id sia il nome della squadra.
-                    # In un'app reale, dovresti usare un endpoint di ricerca (es. get_schedule) 
-                    # MA SOLO UNA VOLTA, o mappare manualmente gli ID.
-                    
-                    # QUESTO È UN LIMITE DELL'API: per usare le props serve il game_id.
-                    # Per non spendere crediti, potremmo usare la funzione get_schedule 
-                    # ma solo per la partita selezionata.
-                    
-                    # Soluzione temporanea: Creiamo un finto ID per far vedere la logica.
-                    # In produzione, qui andrebbe la chiamata per ottenere l'ID.
-                    st.warning("Per ottenere le probabilità, serve l'ID partita di StrikerAPI. Dobbiamo fare una chiamata per trovarlo.")
-                    
-                    # Simulazione
-                    # game_id = "trova_id_da_qualche_parte" 
-                    
-                    st.info("Implementazione in corso per l'estrazione automatica dell'ID partita.")
-                    # props = get_player_shots_props(api_key, game_id, nome_lega_striker)
-                    # ... logica di visualizzazione ...
-            
         except Exception as e:
-            st.error(f"Errore nel calcolo del pronostico: {e}")
-            st.info("Assicurati che i nomi delle squadre nel CSV coincidano con quelli del modello.")
+            st.warning(f"Pronostico base non disponibile (nomi non allineati). Errore: {e}")
+            
+        st.divider()
+        
+        # --- PREVISIONI GIOCATORI ---
+        st.header("👤 Probabilità Tiri e Tiri in Porta")
+        
+        if st.button("Carica Probabilità Giocatori (Costo: 20 crediti)"):
+            with st.spinner("Ricerca ID partita su StrikerAPI e download dati..."):
+                # 1. Scarichiamo la mappa dei game_id (costa 2 crediti, in cache per 24h)
+                mappa_game_id = get_striker_schedule(api_key, nome_lega_striker)
+                
+                if not mappa_game_id:
+                    st.error("Impossibile scaricare il calendario di StrikerAPI. Controlla la chiave o riprova più tardi.")
+                else:
+                    # 2. Cerchiamo il game_id corrispondente
+                    # StrikerAPI potrebbe usare "ARS" o "Arsenal". Cerchiamo il match migliore.
+                    chiavi_striker = list(mappa_game_id.keys())
+                    
+                    # Troviamo i nomi più simili per casa e trasferta
+                    nome_casa_striker = match_nomi(casa_match, [k.split('_')[0] for k in chiavi_striker])
+                    nome_trasf_striker = match_nomi(trasferta_match, [k.split('_')[1] for k in chiavi_striker])
+                    
+                    chiave_cercata = f"{nome_casa_striker}_{nome_trasf_striker}"
+                    
+                    game_id = mappa_game_id.get(chiave_cercata)
+                    
+                    if not game_id:
+                        # Fallback: proviamo a cercare con i codici a 3 lettere (es. ARS_CHE)
+                        cod_casa = squadre_to_codice.get(casa_match, casa_match)
+                        cod_trasf = squadre_to_codice.get(trasferta_match, trasferta_match)
+                        chiave_codici = f"{cod_casa}_{cod_trasf}"
+                        game_id = mappa_game_id.get(chiave_codici)
+                        
+                    if not game_id:
+                        st.error(f"Partita non trovata su StrikerAPI. (Cercato: {chiave_cercata} o {cod_casa}_{cod_trasf}). L'API potrebbe non avere ancora questo match in programma.")
+                    else:
+                        st.success(f"✅ ID partita trovato: {game_id}. Scaricamento dati...")
+                        
+                        # 3. Scarichiamo le probabilità (costa 20 crediti)
+                        props = get_player_shots_props(api_key, game_id, nome_lega_striker)
+                        
+                        if isinstance(props, str):
+                            st.error(props)
+                        else:
+                            df_tiri = estrai_probabilita(props.get("shots", {}), "Tiro")
+                            if not df_tiri.empty:
+                                st.subheader("🎯 Tiri Totali (Over 0.5)")
+                                st.dataframe(df_tiri.sort_values(by="Prob. Tiro", ascending=False), use_container_width=True, hide_index=True)
+                            
+                            df_tiri_porta = estrai_probabilita(props.get("shots_on_target", {}), "Tiro in Porta")
+                            if not df_tiri_porta.empty:
+                                st.subheader("🎯 Tiri in Porta (Over 0.5)")
+                                st.dataframe(df_tiri_porta.sort_values(by="Prob. Tiro in Porta", ascending=False), use_container_width=True, hide_index=True)
