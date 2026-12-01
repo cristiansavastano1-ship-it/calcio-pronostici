@@ -26,9 +26,9 @@ campionato = st.sidebar.selectbox(
     ["Premier League", "Serie A", "La Liga", "Bundesliga", "Ligue 1"]
 )
 
-# QUI LA CORREZIONE: Nomi esatti senza trattini come richiesto dall'API
+# QUI LA CORREZIONE DEFINITIVA: "soccer" per la Premier League
 mappa_campionati = {
-    "Premier League": {"fd": "E0", "striker": "premierleague"}, 
+    "Premier League": {"fd": "E0", "striker": "soccer"}, 
     "Serie A": {"fd": "I1", "striker": "seriea"},
     "La Liga": {"fd": "SP1", "striker": "laliga"},
     "Bundesliga": {"fd": "D1", "striker": "bundesliga"},
