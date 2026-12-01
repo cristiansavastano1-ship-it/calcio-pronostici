@@ -2,4 +2,4 @@ streamlit
 pandas
 penaltyblog
 scipy
-soccerdata
+strikerapi
