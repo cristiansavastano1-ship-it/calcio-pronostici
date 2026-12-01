@@ -5,12 +5,13 @@ import numpy as np
 from scipy.stats import poisson
 from datetime import datetime
 from strikerapi import Client, APIError
+import json
 
 # --- CALCOLO DINAMICO DELLA STAGIONE ---
 anno_corrente = datetime.now().year
-anno_inizio_stagione = anno_corrente if datetime.now().month >= 7 else anno_corrente - 1
-stagione_striker = str(anno_inizio_stagione)
-codice_football_data = f"{str(anno_inizio_stagione)[-2:]}{str(anno_inizio_stagione+1)[-2:]}"
+# FORZIAMO IL 2025 PER NON SPRECARE CREDITI SUL 2026 VUOTO
+stagione_striker = "2025" 
+codice_football_data = f"{str(anno_corrente)[-2:]}{str(anno_corrente+1)[-2:]}"
 
 st.set_page_config(page_title="Calcio Betting Model 2026", page_icon="⚽", layout="wide")
 
@@ -36,24 +37,18 @@ codice_lega_fd = mappa_campionati[campionato]["fd"]
 nome_lega_striker = mappa_campionati[campionato]["striker"]
 
 # --- TRADUTTORE NOMI SQUADRE -> CODICI STRIKERAPI ---
-# Qui mappiamo i nomi di football-data ai codici a 3 lettere di StrikerAPI
 squadre_to_codice = {
-    # Premier League
     "Arsenal": "ARS", "Aston Villa": "AVL", "Bournemouth": "BOU", "Brentford": "BRE",
     "Brighton": "BHA", "Chelsea": "CHE", "Crystal Palace": "CRY", "Everton": "EVE",
     "Fulham": "FUL", "Liverpool": "LIV", "Luton": "LUT", "Man City": "MCI",
     "Man United": "MUN", "Newcastle": "NEW", "Nott'm Forest": "NFO", 
     "Sheffield United": "SHU", "Tottenham": "TOT", "West Ham": "WHU", 
     "Wolves": "WOL", "Burnley": "BUR",
-    # Serie A (Aggiunti i codici principali)
     "Inter": "INT", "Milan": "MIL", "Juventus": "JUV", "Napoli": "NAP",
     "Roma": "ROM", "Lazio": "LAZ", "Atalanta": "ATA", "Fiorentina": "FIO",
-    # La Liga
     "Real Madrid": "RMA", "Barcelona": "BAR", "Atletico Madrid": "ATM",
     "Girona": "GIR", "Athletic Bilbao": "ATH", "Real Sociedad": "RSO",
-    # Bundesliga
     "Bayern Munich": "FCB", "Dortmund": "BVB", "Leverkusen": "B04", "RB Leipzig": "RBL",
-    # Ligue 1
     "Paris SG": "PSG", "Marseille": "OM", "Lyon": "OL", "Monaco": "ASM", "Lille": "LOSC"
 }
 
@@ -84,26 +79,19 @@ def allena_modello(data):
     return model
 
 # --- DATI GIOCATORI (StrikerAPI) ---
-@st.cache_data(show_spinner=False)
+# AGGIUNTO ttl=86400 (24 ore): memorizza i dati per un giorno intero, salvando i crediti!
+@st.cache_data(show_spinner=False, ttl=86400) 
 def carica_stats_giocatori(api_key, lega_striker, stagione):
     if not api_key:
         return "ERRORE: Inserisci la tua API Key di StrikerAPI nella barra laterale."
     try:
         client = Client(api_key=api_key)
         
-        # Tentiamo con la stagione corrente
+        # Facciamo UNA SOLA chiamata (solo i tiri) per risparmiare crediti
         leaders_shots = client.get_leaders(stat="shots", league=lega_striker, season=stagione, per90=True, limit=50)
-        
-        # Se la stagione corrente è vuota, proviamo con quella precedente
-        if not leaders_shots.get("leaders"):
-            stagione_prec = str(int(stagione) - 1)
-            leaders_shots = client.get_leaders(stat="shots", league=lega_striker, season=stagione_prec, per90=True, limit=50)
-            leaders_goals = client.get_leaders(stat="goals", league=lega_striker, season=stagione_prec, per90=True, limit=50)
-        else:
-            leaders_goals = client.get_leaders(stat="goals", league=lega_striker, season=stagione, per90=True, limit=50)
             
         if not leaders_shots.get("leaders"):
-            return "L'API non ha restituito alcun leader per tiri e gol (la stagione potrebbe non essere ancora iniziata)."
+            return "L'API non ha restituito alcun leader per i tiri.", None
 
         def parse_leaders(leaders_data):
             data = []
@@ -111,72 +99,69 @@ def carica_stats_giocatori(api_key, lega_striker, stagione):
             for item in items:
                 if not isinstance(item, dict): continue
                 
-                p_name = item.get('player_name')
-                if not p_name and isinstance(item.get('player'), dict):
-                    p_name = item['player'].get('name')
-                elif not p_name:
-                    p_name = item.get('player')
-                    
-                t_name = item.get('team_name')
-                if not t_name and isinstance(item.get('team'), dict):
-                    t_name = item['team'].get('name')
-                elif not t_name:
-                    t_name = item.get('team')
-                    
+                p_name = "Sconosciuto"
+                if 'player_name' in item: p_name = item['player_name']
+                elif 'player' in item:
+                    if isinstance(item['player'], str): p_name = item['player']
+                    elif isinstance(item['player'], dict): p_name = item['player'].get('name', 'Sconosciuto')
+                elif 'name' in item: p_name = item['name']
+
+                t_name = "Sconosciuta"
+                if 'team_name' in item: t_name = item['team_name']
+                elif 'team' in item:
+                    if isinstance(item['team'], str): t_name = item['team']
+                    elif isinstance(item['team'], dict): t_name = item['team'].get('name', 'Sconosciuta')
+                elif 'team_code' in item: t_name = item['team_code']
+
                 val = item.get('value', 0)
-                data.append({'player_name': str(p_name), 'team_code': str(t_name), 'value': val})
+                if val is None: val = 0
+
+                data.append({'player_name': p_name, 'team_code': t_name, 'value': val})
             return pd.DataFrame(data)
         
         df_shots = parse_leaders(leaders_shots)
-        df_goals = parse_leaders(leaders_goals)
         
-        if df_shots.empty and df_goals.empty:
-            return "L'API ha risposto ma i dati sono vuoti."
+        if df_shots.empty:
+            return "L'API ha risposto ma i dati sono vuoti.", None
 
-        df_merged = pd.merge(
-            df_shots, df_goals,
-            on=['player_name', 'team_code'],
-            how='outer',
-            suffixes=('_shots', '_goals')
-        ).fillna(0)
-        
-        df_merged = df_merged.rename(columns={
+        df_shots = df_shots.rename(columns={
             'player_name': 'Giocatore',
             'team_code': 'Codice Squadra',
-            'value_shots': 'Tiri/90',
-            'value_goals': 'Gol/90'
+            'value': 'Tiri/90'
         })
         
-        df_merged['Cartellini/90'] = 0.0 
+        # Aggiungiamo colonne vuote per i gol (per ora)
+        df_shots['Gol/90'] = 0.0
+        df_shots['Cartellini/90'] = 0.0 
         
-        return df_merged[['Giocatore', 'Codice Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
+        df_shots = df_shots[df_shots['Giocatore'] != "Sconosciuto"]
+        df_shots = df_shots[df_shots['Codice Squadra'] != "Sconosciuta"]
+        
+        return df_shots[['Giocatore', 'Codice Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']], leaders_shots
     except APIError as e:
-        return f"ERRORE API: {e.message}"
+        return f"ERRORE API: {e.message}", None
     except Exception as e:
-        return f"ERRORE: {e}"
+        return f"ERRORE: {e}", None
 
 def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     if isinstance(df, str): return df
     
-    # Convertiamo i nomi delle squadre nei codici a 3 lettere
     codice_casa = squadre_to_codice.get(squadra_casa, squadra_casa)
     codice_trasferta = squadre_to_codice.get(squadra_trasferta, squadra_trasferta)
     
-    # Filtriamo usando i codici. (contains gestisce casi come "CHE/MNC")
     mask_casa = df['Codice Squadra'].str.contains(codice_casa, case=False, na=False)
     mask_trasferta = df['Codice Squadra'].str.contains(codice_trasferta, case=False, na=False)
     
     df_filtrato = df[mask_casa | mask_trasferta].copy()
     
     if df_filtrato.empty:
-        # Mostriamo a schermo i codici se non trova nulla
         codici_presenti = df['Codice Squadra'].unique().tolist()
-        return f"Nessun giocatore trovato. Cercavo i codici '{codice_casa}' e '{codice_trasferta}'. Codici presenti nell'API: {', '.join(codici_presenti[:15])}..."
+        return f"Nessun giocatore trovato. Cercavo i codici '{codice_casa}' e '{codice_trasferta}'. Codici presenti: {', '.join(codici_presenti[:15])}..."
         
     return df_filtrato.sort_values(by='Tiri/90', ascending=False)
 
 # --- INTERFACCIA PRINCIPALE ---
-st.title(f"⚽ Pronostici Calcio Avanzati ({anno_inizio_stagione}/{anno_inizio_stagione+1})")
+st.title(f"⚽ Pronostici Calcio Avanzati (Stagione {stagione_striker})")
 st.write(f"Stai analizzando: **{campionato}**")
 
 with st.spinner("Caricamento dati e addestramento del modello..."):
@@ -285,19 +270,28 @@ if st.session_state.pred is not None:
     st.divider()
     
     # Sezione 5: Mercati Giocatori (StrikerAPI)
-    st.subheader(f"👤 Mercati Giocatori (StrikerAPI)")
+    st.subheader(f"👤 Mercati Giocatori (StrikerAPI - Stagione {stagione_striker})")
     if st.button("Carica Statistiche Giocatori"):
         with st.spinner(f"Download dati {campionato} da StrikerAPI..."):
-            df_stats = carica_stats_giocatori(api_key, nome_lega_striker, stagione_striker)
-            df_filtrato = filtra_giocatori(df_stats, casa_match, trasferta_match)
+            result = carica_stats_giocatori(api_key, nome_lega_striker, stagione_striker)
             
-            if isinstance(df_filtrato, str):
-                st.error(df_filtrato)
+            if isinstance(result, tuple):
+                df_stats, raw_json = result
+                
+                if isinstance(df_stats, str):
+                    st.error(df_stats)
+                else:
+                    df_filtrato = filtra_giocatori(df_stats, casa_match, trasferta_match)
+                    
+                    if isinstance(df_filtrato, str):
+                        st.error(df_filtrato)
+                    else:
+                        st.success("✅ Dati caricati con successo!")
+                        df_filtrato = df_filtrato.rename(columns={'Codice Squadra': 'Squadra (Codice)'})
+                        st.dataframe(df_filtrato, use_container_width=True, hide_index=True)
+                        
+                # Il pannello JSON rimane per sicurezza
+                with st.expander("🔍 Mostra JSON grezzo (Debug)"):
+                    st.json(raw_json)
             else:
-                st.success("✅ Dati caricati con successo!")
-                # Rinominiamo la colonna del codice per non confondere
-                df_filtrato = df_filtrato.rename(columns={'Codice Squadra': 'Squadra (Codice)'})
-                st.dataframe(df_filtrato, use_container_width=True, hide_index=True)
-                st.markdown("#### 🎯 Top 3 per Tiri / 90 min")
-                top3 = df_filtrato.nlargest(3, 'Tiri/90')[['Giocatore', 'Squadra (Codice)', 'Tiri/90', 'Gol/90']]
-                st.dataframe(top3, use_container_width=True, hide_index=True)
+                st.error(result)
