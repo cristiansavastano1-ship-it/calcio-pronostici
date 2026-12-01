@@ -6,7 +6,7 @@ from scipy.stats import poisson
 from datetime import datetime
 from strikerapi import Client, APIError
 
-# --- CALCOLO DINAMICO DELLA STAGIONE (Siamo nel 2026) ---
+# --- CALCOLO DINAMICO DELLA STAGIONE ---
 anno_corrente = datetime.now().year
 anno_inizio_stagione = anno_corrente if datetime.now().month >= 7 else anno_corrente - 1
 stagione_striker = str(anno_inizio_stagione)
@@ -26,13 +26,13 @@ campionato = st.sidebar.selectbox(
     ["Premier League", "Serie A", "La Liga", "Bundesliga", "Ligue 1"]
 )
 
-# Mappatura per football-data e StrikerAPI
+# QUI LA CORREZIONE: Nomi esatti senza trattini come richiesto dall'API
 mappa_campionati = {
-    "Premier League": {"fd": "E0", "striker": "premier-league"},
-    "Serie A": {"fd": "I1", "striker": "serie-a"},
-    "La Liga": {"fd": "SP1", "striker": "la-liga"},
+    "Premier League": {"fd": "E0", "striker": "premierleague"}, 
+    "Serie A": {"fd": "I1", "striker": "seriea"},
+    "La Liga": {"fd": "SP1", "striker": "laliga"},
     "Bundesliga": {"fd": "D1", "striker": "bundesliga"},
-    "Ligue 1": {"fd": "F1", "striker": "ligue-1"}
+    "Ligue 1": {"fd": "F1", "striker": "ligue1"}
 }
 codice_lega_fd = mappa_campionati[campionato]["fd"]
 nome_lega_striker = mappa_campionati[campionato]["striker"]
@@ -68,7 +68,7 @@ def carica_stats_giocatori(api_key, lega_striker):
     try:
         client = Client(api_key=api_key)
         
-        # Otteniamo i leader per tiri e gol. StrikerAPI usa 'shots' e 'goals'.
+        # Otteniamo i leader per tiri e gol
         leaders_shots = client.get_leaders(stat="shots", league=lega_striker, per90=True, limit=50)
         leaders_goals = client.get_leaders(stat="goals", league=lega_striker, per90=True, limit=50)
         
@@ -76,7 +76,7 @@ def carica_stats_giocatori(api_key, lega_striker):
         df_shots = pd.DataFrame(leaders_shots["leaders"])
         df_goals = pd.DataFrame(leaders_goals["leaders"])
         
-        # Uniamo i due DataFrame in base al nome del giocatore e della squadra
+        # Uniamo i due DataFrame
         df_merged = pd.merge(
             df_shots[['player_name', 'team_name', 'value']],
             df_goals[['player_name', 'team_name', 'value']],
@@ -92,8 +92,7 @@ def carica_stats_giocatori(api_key, lega_striker):
             'value_goals': 'Gol/90'
         })
         
-        # StrikerAPI non fornisce direttamente i cartellini nei leader, quindi li ometteremo o li lasceremo a 0
-        df_merged['Cartellini/90'] = 0.0
+        df_merged['Cartellini/90'] = 0.0 # Non disponibile nei leader gratuiti
         
         return df_merged[['Giocatore', 'Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
     except APIError as e:
@@ -104,7 +103,6 @@ def carica_stats_giocatori(api_key, lega_striker):
 def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     if isinstance(df, str): return df
     
-    # Mappatura per far coincidere i nomi di football-data con quelli di StrikerAPI
     mappatura = {
         "Man United": "Manchester United", "Man City": "Manchester City",
         "Nott'm Forest": "Nottingham Forest", "Sheffield United": "Sheffield United",
