@@ -1,45 +1,41 @@
-import os
 import streamlit as st
 import pandas as pd
 import penaltyblog as pb
 import numpy as np
 from scipy.stats import poisson
 from datetime import datetime
+from strikerapi import Client, APIError
 
-# --- FORZIAMO SELENIUMBASE A USARE UNA CARTELLA SCRIVIBILE ---
-from seleniumbase.core import browser_launcher
-DRIVER_DIR = "/tmp/seleniumbase_drivers"
-os.makedirs(DRIVER_DIR, exist_ok=True)
-browser_launcher.override_driver_dir(DRIVER_DIR)
-
-# Ora possiamo importare soccerdata in sicurezza
-import soccerdata as sd
-
-# --- CALCOLO DINAMICO DELLA STAGIONE ---
+# --- CALCOLO DINAMICO DELLA STAGIONE (Siamo nel 2026) ---
 anno_corrente = datetime.now().year
 anno_inizio_stagione = anno_corrente if datetime.now().month >= 7 else anno_corrente - 1
-stagione_sofascore = str(anno_inizio_stagione)
+stagione_striker = str(anno_inizio_stagione)
 codice_football_data = f"{str(anno_inizio_stagione)[-2:]}{str(anno_inizio_stagione+1)[-2:]}"
 
 st.set_page_config(page_title="Calcio Betting Model 2026", page_icon="⚽", layout="wide")
 
-# --- BARRA LATERALE ---
-st.sidebar.header("⚙️ Impostazioni Campionato")
+# --- BARRA LATERALE (SIDEBAR) ---
+st.sidebar.header("⚙️ Impostazioni API")
+api_key = st.sidebar.text_input("StrikerAPI Key", type="password", help="Inserisci la chiave gratuita di StrikerAPI.")
+st.sidebar.info("Se non hai la chiave, registrati su strikerapi.com/signup (500 crediti gratis).")
+
+# --- BARRA LATERALE (CAMPIONATO) ---
+st.sidebar.header("🏆 Campionato")
 campionato = st.sidebar.selectbox(
     "Scegli il campionato", 
     ["Premier League", "Serie A", "La Liga", "Bundesliga", "Ligue 1"]
 )
 
-# QUI LA CORREZIONE: I nomi per Sofascore devono essere quelli ufficiali lunghi
+# Mappatura per football-data e StrikerAPI
 mappa_campionati = {
-    "Premier League": {"fd": "E0", "sofascore": "ENG-Premier League"},
-    "Serie A": {"fd": "I1", "sofascore": "ITA-Serie A"},
-    "La Liga": {"fd": "SP1", "sofascore": "ESP-La Liga"},
-    "Bundesliga": {"fd": "D1", "sofascore": "GER-Bundesliga"},
-    "Ligue 1": {"fd": "F1", "sofascore": "FRA-Ligue 1"}
+    "Premier League": {"fd": "E0", "striker": "premier-league"},
+    "Serie A": {"fd": "I1", "striker": "serie-a"},
+    "La Liga": {"fd": "SP1", "striker": "la-liga"},
+    "Bundesliga": {"fd": "D1", "striker": "bundesliga"},
+    "Ligue 1": {"fd": "F1", "striker": "ligue-1"}
 }
 codice_lega_fd = mappa_campionati[campionato]["fd"]
-nome_lega_sofascore = mappa_campionati[campionato]["sofascore"]
+nome_lega_striker = mappa_campionati[campionato]["striker"]
 
 # --- DATI MODELLO (Gol, Angoli, Cartellini) ---
 @st.cache_data
@@ -64,38 +60,51 @@ def allena_modello(data):
     model.fit()
     return model
 
-# --- DATI GIOCATORI (Sofascore tramite soccerdata) ---
+# --- DATI GIOCATORI (StrikerAPI) ---
 @st.cache_data(show_spinner=False)
-def carica_stats_giocatori(lega_sofascore, stagione):
+def carica_stats_giocatori(api_key, lega_striker):
+    if not api_key:
+        return "ERRORE: Inserisci la tua API Key di StrikerAPI nella barra laterale."
     try:
-        sofascore = sd.Sofascore(leagues=lega_sofascore, seasons=stagione)
+        client = Client(api_key=api_key)
         
-        df_players = sofascore.read_player_season_stats()
+        # Otteniamo i leader per tiri e gol. StrikerAPI usa 'shots' e 'goals'.
+        leaders_shots = client.get_leaders(stat="shots", league=lega_striker, per90=True, limit=50)
+        leaders_goals = client.get_leaders(stat="goals", league=lega_striker, per90=True, limit=50)
         
-        # Adattiamo i nomi delle colonne di Sofascore
-        df_players = df_players.rename(columns={
-            'player': 'Giocatore',
-            'team': 'Squadra',
-            'goals': 'Gol',
-            'shotsTotal': 'Tiri Totali', # Sofascore usa shotsTotal
-            'minutesPlayed': 'Minuti',
-            'yellowCards': 'Cartellini'
-        }).fillna(0)
+        # Convertiamo in DataFrame
+        df_shots = pd.DataFrame(leaders_shots["leaders"])
+        df_goals = pd.DataFrame(leaders_goals["leaders"])
         
-        # Calcoliamo le medie per 90 minuti
-        df_players['Minuti'] = df_players['Minuti'].replace(0, np.nan)
-        df_players['Tiri/90'] = (df_players['Tiri Totali'] / df_players['Minuti'] * 90).fillna(0)
-        df_players['Gol/90'] = (df_players['Gol'] / df_players['Minuti'] * 90).fillna(0)
-        df_players['Cartellini/90'] = (df_players['Cartellini'] / df_players['Minuti'] * 90).fillna(0)
+        # Uniamo i due DataFrame in base al nome del giocatore e della squadra
+        df_merged = pd.merge(
+            df_shots[['player_name', 'team_name', 'value']],
+            df_goals[['player_name', 'team_name', 'value']],
+            on=['player_name', 'team_name'],
+            how='outer',
+            suffixes=('_shots', '_goals')
+        ).fillna(0)
         
-        return df_players[['Giocatore', 'Squadra', 'Minuti', 'Gol', 'Tiri Totali', 'Cartellini', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
+        df_merged = df_merged.rename(columns={
+            'player_name': 'Giocatore',
+            'team_name': 'Squadra',
+            'value_shots': 'Tiri/90',
+            'value_goals': 'Gol/90'
+        })
+        
+        # StrikerAPI non fornisce direttamente i cartellini nei leader, quindi li ometteremo o li lasceremo a 0
+        df_merged['Cartellini/90'] = 0.0
+        
+        return df_merged[['Giocatore', 'Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
+    except APIError as e:
+        return f"ERRORE API: {e.message}"
     except Exception as e:
         return f"ERRORE: {e}"
 
 def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     if isinstance(df, str): return df
     
-    # Mappatura per far coincidere i nomi di football-data con quelli di Sofascore
+    # Mappatura per far coincidere i nomi di football-data con quelli di StrikerAPI
     mappatura = {
         "Man United": "Manchester United", "Man City": "Manchester City",
         "Nott'm Forest": "Nottingham Forest", "Sheffield United": "Sheffield United",
@@ -109,7 +118,7 @@ def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     
     df_filtrato = df[df['Squadra'].isin([sq_casa, sq_trasferta])].copy()
     if df_filtrato.empty:
-        return "Nessun giocatore trovato per queste squadre nel database di Sofascore."
+        return "Nessun giocatore trovato per queste squadre nei leader di StrikerAPI."
     return df_filtrato.sort_values(by='Tiri/90', ascending=False)
 
 # --- INTERFACCIA PRINCIPALE ---
@@ -217,11 +226,11 @@ if st.session_state.pred is not None:
         st.metric("Over 4.5", f"{p_over_45:.1%}", help=f"Quota: {1/p_over_45:.2f}")
     st.divider()
     
-    # Sezione 5: Mercati Giocatori (Sofascore)
-    st.subheader(f"👤 Mercati Giocatori (Dati Stagione {stagione_sofascore} da Sofascore)")
+    # Sezione 5: Mercati Giocatori (StrikerAPI)
+    st.subheader(f"👤 Mercati Giocatori (Dati Stagione {stagione_striker} da StrikerAPI)")
     if st.button("Carica Statistiche Giocatori"):
-        with st.spinner(f"Download dati {campionato} {stagione_sofascore} da Sofascore... (la prima volta può richiedere 1-2 minuti)"):
-            df_stats = carica_stats_giocatori(nome_lega_sofascore, stagione_sofascore)
+        with st.spinner(f"Download dati {campionato} {stagione_striker} da StrikerAPI..."):
+            df_stats = carica_stats_giocatori(api_key, nome_lega_striker)
             df_filtrato = filtra_giocatori(df_stats, casa_match, trasferta_match)
             
             if isinstance(df_filtrato, str):
