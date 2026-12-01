@@ -44,7 +44,6 @@ def carica_dati_modello(lega_fd, stagione_codice):
     try:
         df_corrente = pd.read_csv(url_corrente)
         df_precedente = pd.read_csv(url_precedente)
-        # Riempiamo i buchi con 0 prima di unire
         df_corrente = df_corrente.fillna(0)
         df_precedente = df_precedente.fillna(0)
         data = pd.concat([df_precedente, df_corrente], ignore_index=True)
@@ -54,7 +53,6 @@ def carica_dati_modello(lega_fd, stagione_codice):
 
 @st.cache_resource
 def allena_modello(data):
-    # Filtriamo solo le partite con gol validi
     df_pulito = data.dropna(subset=["FTHG", "FTAG"])
     model = pb.models.DixonColesGoalModel(
         goals_home=df_pulito["FTHG"], goals_away=df_pulito["FTAG"],
@@ -65,34 +63,57 @@ def allena_modello(data):
 
 # --- DATI GIOCATORI (StrikerAPI) ---
 @st.cache_data(show_spinner=False)
-def carica_stats_giocatori(api_key, lega_striker):
+def carica_stats_giocatori(api_key, lega_striker, stagione):
     if not api_key:
         return "ERRORE: Inserisci la tua API Key di StrikerAPI nella barra laterale."
     try:
         client = Client(api_key=api_key)
         
-        leaders_shots = client.get_leaders(stat="shots", league=lega_striker, per90=True, limit=50)
-        leaders_goals = client.get_leaders(stat="goals", league=lega_striker, per90=True, limit=50)
+        # Tentiamo con la stagione corrente
+        leaders_shots = client.get_leaders(stat="shots", league=lega_striker, season=stagione, per90=True, limit=50)
         
-        # Funzione robusta per estrarre i dati, indipendentemente dalla struttura JSON
+        # Se la stagione corrente è vuota, proviamo con quella precedente
+        if not leaders_shots.get("leaders"):
+            stagione_prec = str(int(stagione) - 1)
+            leaders_shots = client.get_leaders(stat="shots", league=lega_striker, season=stagione_prec, per90=True, limit=50)
+            leaders_goals = client.get_leaders(stat="goals", league=lega_striker, season=stagione_prec, per90=True, limit=50)
+        else:
+            leaders_goals = client.get_leaders(stat="goals", league=lega_striker, season=stagione, per90=True, limit=50)
+            
+        if not leaders_shots.get("leaders"):
+            return "L'API non ha restituito alcun leader per tiri e gol (la stagione potrebbe non essere ancora iniziata)."
+
+        # Parser robusto
         def parse_leaders(leaders_data):
             data = []
-            for item in leaders_data.get("leaders", []):
-                # Proviamo varie combinazioni di nomi di chiavi
-                p_name = item.get('player_name') or (item.get('player') if isinstance(item.get('player'), str) else item.get('player', {}).get('name')) or "Sconosciuto"
-                t_name = item.get('team_name') or (item.get('team') if isinstance(item.get('team'), str) else item.get('team', {}).get('name')) or "Sconosciuta"
+            # Gestiamo sia il caso in cui 'leaders' sia una lista diretta che un dizionario
+            items = leaders_data.get("leaders", []) if isinstance(leaders_data, dict) else leaders_data
+            
+            for item in items:
+                if not isinstance(item, dict): continue
+                
+                p_name = item.get('player_name')
+                if not p_name and isinstance(item.get('player'), dict):
+                    p_name = item['player'].get('name')
+                elif not p_name:
+                    p_name = item.get('player')
+                    
+                t_name = item.get('team_name')
+                if not t_name and isinstance(item.get('team'), dict):
+                    t_name = item['team'].get('name')
+                elif not t_name:
+                    t_name = item.get('team')
+                    
                 val = item.get('value', 0)
-                data.append({'player_name': p_name, 'team_name': t_name, 'value': val})
+                data.append({'player_name': str(p_name), 'team_name': str(t_name), 'value': val})
             return pd.DataFrame(data)
         
         df_shots = parse_leaders(leaders_shots)
         df_goals = parse_leaders(leaders_goals)
         
-        # Se uno dei due è vuoto, gestiamo
-        if df_shots.empty or df_goals.empty:
-            return "Dati non sufficienti restituiti da StrikerAPI per questa lega."
+        if df_shots.empty and df_goals.empty:
+            return "L'API ha risposto ma i dati sono vuoti."
 
-        # Uniamo i due DataFrame
         df_merged = pd.merge(
             df_shots, df_goals,
             on=['player_name', 'team_name'],
@@ -118,20 +139,19 @@ def carica_stats_giocatori(api_key, lega_striker):
 def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     if isinstance(df, str): return df
     
-    mappatura = {
-        "Man United": "Manchester United", "Man City": "Manchester City",
-        "Nott'm Forest": "Nottingham Forest", "Sheffield United": "Sheffield United",
-        "West Ham": "West Ham United", "Newcastle": "Newcastle United",
-        "Tottenham": "Tottenham Hotspur", "Wolves": "Wolverhampton Wanderers",
-        "Brighton": "Brighton & Hove Albion", "Inter": "Inter", "Milan": "AC Milan",
-        "Roma": "AS Roma", "Lazio": "Lazio", "Juventus": "Juventus", "Napoli": "Napoli"
-    }
-    sq_casa = mappatura.get(squadra_casa, squadra_casa)
-    sq_trasferta = mappatura.get(squadra_trasferta, squadra_trasferta)
+    # Usiamo 'str.contains' per essere più flessibili (es. "Arsenal" troverà "Arsenal FC")
+    # Mettiamo il case=False per ignorare maiuscole/minuscole
+    mask_casa = df['Squadra'].str.contains(squadra_casa, case=False, na=False)
+    mask_trasferta = df['Squadra'].str.contains(squadra_trasferta, case=False, na=False)
     
-    df_filtrato = df[df['Squadra'].isin([sq_casa, sq_trasferta])].copy()
+    df_filtrato = df[mask_casa | mask_trasferta].copy()
+    
     if df_filtrato.empty:
-        return "Nessun giocatore trovato per queste squadre nei leader di StrikerAPI."
+        # Se è vuoto, estraiamo i nomi delle squadre per far vedere all'utente cosa c'è nell'API
+        squadre_presenti = df['Squadra'].unique().tolist()
+        squadre_str = ", ".join(squadre_presenti[:10]) # Mostriamo le prime 10
+        return f"Nessun giocatore trovato per '{squadra_casa}' o '{squadra_trasferta}'. Le squadre restituite dall'API sono: {squadre_str}... (Se i nomi sono diversi, aggiorna la mappatura)."
+        
     return df_filtrato.sort_values(by='Tiri/90', ascending=False)
 
 # --- INTERFACCIA PRINCIPALE ---
@@ -217,17 +237,14 @@ if st.session_state.pred is not None:
     st.dataframe(styled_combo, use_container_width=True, hide_index=True)
     st.divider()
     
-    # Sezione 4: Angoli e Cartellini (con gestione dei valori mancanti)
+    # Sezione 4: Angoli e Cartellini
     col_angoli, col_cards = st.columns(2)
     with col_angoli:
         st.subheader("🚩 Angoli")
-        # Calcolo sicuro delle medie, con fallback se i dati sono 0 o NaN
         avg_home_c = data[data['HomeTeam'] == casa_match]['HC'].replace(0, np.nan).mean()
         avg_away_c = data[data['AwayTeam'] == trasferta_match]['AC'].replace(0, np.nan).mean()
-        
         if pd.isna(avg_home_c): avg_home_c = 5.5
         if pd.isna(avg_away_c): avg_away_c = 5.0
-        
         lambda_c = avg_home_c + avg_away_c
         p_over_95 = 1 - poisson.cdf(9, lambda_c)
         p_over_105 = 1 - poisson.cdf(10, lambda_c)
@@ -237,10 +254,8 @@ if st.session_state.pred is not None:
         st.subheader("🟨 Cartellini")
         avg_home_cd = data[data['HomeTeam'] == casa_match]['HY'].replace(0, np.nan).mean()
         avg_away_cd = data[data['AwayTeam'] == trasferta_match]['AY'].replace(0, np.nan).mean()
-        
         if pd.isna(avg_home_cd): avg_home_cd = 1.8
         if pd.isna(avg_away_cd): avg_away_cd = 2.0
-        
         lambda_cd = avg_home_cd + avg_away_cd
         p_over_35 = 1 - poisson.cdf(3, lambda_cd)
         p_over_45 = 1 - poisson.cdf(4, lambda_cd)
@@ -249,10 +264,10 @@ if st.session_state.pred is not None:
     st.divider()
     
     # Sezione 5: Mercati Giocatori (StrikerAPI)
-    st.subheader(f"👤 Mercati Giocatori (Dati Stagione {stagione_striker} da StrikerAPI)")
+    st.subheader(f"👤 Mercati Giocatori (StrikerAPI)")
     if st.button("Carica Statistiche Giocatori"):
-        with st.spinner(f"Download dati {campionato} {stagione_striker} da StrikerAPI..."):
-            df_stats = carica_stats_giocatori(api_key, nome_lega_striker)
+        with st.spinner(f"Download dati {campionato} da StrikerAPI..."):
+            df_stats = carica_stats_giocatori(api_key, nome_lega_striker, stagione_striker)
             df_filtrato = filtra_giocatori(df_stats, casa_match, trasferta_match)
             
             if isinstance(df_filtrato, str):
