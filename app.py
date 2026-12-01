@@ -35,6 +35,28 @@ mappa_campionati = {
 codice_lega_fd = mappa_campionati[campionato]["fd"]
 nome_lega_striker = mappa_campionati[campionato]["striker"]
 
+# --- TRADUTTORE NOMI SQUADRE -> CODICI STRIKERAPI ---
+# Qui mappiamo i nomi di football-data ai codici a 3 lettere di StrikerAPI
+squadre_to_codice = {
+    # Premier League
+    "Arsenal": "ARS", "Aston Villa": "AVL", "Bournemouth": "BOU", "Brentford": "BRE",
+    "Brighton": "BHA", "Chelsea": "CHE", "Crystal Palace": "CRY", "Everton": "EVE",
+    "Fulham": "FUL", "Liverpool": "LIV", "Luton": "LUT", "Man City": "MCI",
+    "Man United": "MUN", "Newcastle": "NEW", "Nott'm Forest": "NFO", 
+    "Sheffield United": "SHU", "Tottenham": "TOT", "West Ham": "WHU", 
+    "Wolves": "WOL", "Burnley": "BUR",
+    # Serie A (Aggiunti i codici principali)
+    "Inter": "INT", "Milan": "MIL", "Juventus": "JUV", "Napoli": "NAP",
+    "Roma": "ROM", "Lazio": "LAZ", "Atalanta": "ATA", "Fiorentina": "FIO",
+    # La Liga
+    "Real Madrid": "RMA", "Barcelona": "BAR", "Atletico Madrid": "ATM",
+    "Girona": "GIR", "Athletic Bilbao": "ATH", "Real Sociedad": "RSO",
+    # Bundesliga
+    "Bayern Munich": "FCB", "Dortmund": "BVB", "Leverkusen": "B04", "RB Leipzig": "RBL",
+    # Ligue 1
+    "Paris SG": "PSG", "Marseille": "OM", "Lyon": "OL", "Monaco": "ASM", "Lille": "LOSC"
+}
+
 # --- DATI MODELLO (Gol, Angoli, Cartellini) ---
 @st.cache_data
 def carica_dati_modello(lega_fd, stagione_codice):
@@ -83,12 +105,9 @@ def carica_stats_giocatori(api_key, lega_striker, stagione):
         if not leaders_shots.get("leaders"):
             return "L'API non ha restituito alcun leader per tiri e gol (la stagione potrebbe non essere ancora iniziata)."
 
-        # Parser robusto
         def parse_leaders(leaders_data):
             data = []
-            # Gestiamo sia il caso in cui 'leaders' sia una lista diretta che un dizionario
             items = leaders_data.get("leaders", []) if isinstance(leaders_data, dict) else leaders_data
-            
             for item in items:
                 if not isinstance(item, dict): continue
                 
@@ -105,7 +124,7 @@ def carica_stats_giocatori(api_key, lega_striker, stagione):
                     t_name = item.get('team')
                     
                 val = item.get('value', 0)
-                data.append({'player_name': str(p_name), 'team_name': str(t_name), 'value': val})
+                data.append({'player_name': str(p_name), 'team_code': str(t_name), 'value': val})
             return pd.DataFrame(data)
         
         df_shots = parse_leaders(leaders_shots)
@@ -116,21 +135,21 @@ def carica_stats_giocatori(api_key, lega_striker, stagione):
 
         df_merged = pd.merge(
             df_shots, df_goals,
-            on=['player_name', 'team_name'],
+            on=['player_name', 'team_code'],
             how='outer',
             suffixes=('_shots', '_goals')
         ).fillna(0)
         
         df_merged = df_merged.rename(columns={
             'player_name': 'Giocatore',
-            'team_name': 'Squadra',
+            'team_code': 'Codice Squadra',
             'value_shots': 'Tiri/90',
             'value_goals': 'Gol/90'
         })
         
         df_merged['Cartellini/90'] = 0.0 
         
-        return df_merged[['Giocatore', 'Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
+        return df_merged[['Giocatore', 'Codice Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
     except APIError as e:
         return f"ERRORE API: {e.message}"
     except Exception as e:
@@ -139,18 +158,20 @@ def carica_stats_giocatori(api_key, lega_striker, stagione):
 def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     if isinstance(df, str): return df
     
-    # Usiamo 'str.contains' per essere più flessibili (es. "Arsenal" troverà "Arsenal FC")
-    # Mettiamo il case=False per ignorare maiuscole/minuscole
-    mask_casa = df['Squadra'].str.contains(squadra_casa, case=False, na=False)
-    mask_trasferta = df['Squadra'].str.contains(squadra_trasferta, case=False, na=False)
+    # Convertiamo i nomi delle squadre nei codici a 3 lettere
+    codice_casa = squadre_to_codice.get(squadra_casa, squadra_casa)
+    codice_trasferta = squadre_to_codice.get(squadra_trasferta, squadra_trasferta)
+    
+    # Filtriamo usando i codici. (contains gestisce casi come "CHE/MNC")
+    mask_casa = df['Codice Squadra'].str.contains(codice_casa, case=False, na=False)
+    mask_trasferta = df['Codice Squadra'].str.contains(codice_trasferta, case=False, na=False)
     
     df_filtrato = df[mask_casa | mask_trasferta].copy()
     
     if df_filtrato.empty:
-        # Se è vuoto, estraiamo i nomi delle squadre per far vedere all'utente cosa c'è nell'API
-        squadre_presenti = df['Squadra'].unique().tolist()
-        squadre_str = ", ".join(squadre_presenti[:10]) # Mostriamo le prime 10
-        return f"Nessun giocatore trovato per '{squadra_casa}' o '{squadra_trasferta}'. Le squadre restituite dall'API sono: {squadre_str}... (Se i nomi sono diversi, aggiorna la mappatura)."
+        # Mostriamo a schermo i codici se non trova nulla
+        codici_presenti = df['Codice Squadra'].unique().tolist()
+        return f"Nessun giocatore trovato. Cercavo i codici '{codice_casa}' e '{codice_trasferta}'. Codici presenti nell'API: {', '.join(codici_presenti[:15])}..."
         
     return df_filtrato.sort_values(by='Tiri/90', ascending=False)
 
@@ -274,7 +295,9 @@ if st.session_state.pred is not None:
                 st.error(df_filtrato)
             else:
                 st.success("✅ Dati caricati con successo!")
+                # Rinominiamo la colonna del codice per non confondere
+                df_filtrato = df_filtrato.rename(columns={'Codice Squadra': 'Squadra (Codice)'})
                 st.dataframe(df_filtrato, use_container_width=True, hide_index=True)
                 st.markdown("#### 🎯 Top 3 per Tiri / 90 min")
-                top3 = df_filtrato.nlargest(3, 'Tiri/90')[['Giocatore', 'Squadra', 'Tiri/90', 'Gol/90']]
+                top3 = df_filtrato.nlargest(3, 'Tiri/90')[['Giocatore', 'Squadra (Codice)', 'Tiri/90', 'Gol/90']]
                 st.dataframe(top3, use_container_width=True, hide_index=True)
