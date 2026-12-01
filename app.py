@@ -9,7 +9,6 @@ import json
 
 # --- CALCOLO DINAMICO DELLA STAGIONE ---
 anno_corrente = datetime.now().year
-# FORZIAMO IL 2025 PER NON SPRECARE CREDITI SUL 2026 VUOTO
 stagione_striker = "2025" 
 codice_football_data = f"{str(anno_corrente)[-2:]}{str(anno_corrente+1)[-2:]}"
 
@@ -35,22 +34,6 @@ mappa_campionati = {
 }
 codice_lega_fd = mappa_campionati[campionato]["fd"]
 nome_lega_striker = mappa_campionati[campionato]["striker"]
-
-# --- TRADUTTORE NOMI SQUADRE -> CODICI STRIKERAPI ---
-squadre_to_codice = {
-    "Arsenal": "ARS", "Aston Villa": "AVL", "Bournemouth": "BOU", "Brentford": "BRE",
-    "Brighton": "BHA", "Chelsea": "CHE", "Crystal Palace": "CRY", "Everton": "EVE",
-    "Fulham": "FUL", "Liverpool": "LIV", "Luton": "LUT", "Man City": "MCI",
-    "Man United": "MUN", "Newcastle": "NEW", "Nott'm Forest": "NFO", 
-    "Sheffield United": "SHU", "Tottenham": "TOT", "West Ham": "WHU", 
-    "Wolves": "WOL", "Burnley": "BUR",
-    "Inter": "INT", "Milan": "MIL", "Juventus": "JUV", "Napoli": "NAP",
-    "Roma": "ROM", "Lazio": "LAZ", "Atalanta": "ATA", "Fiorentina": "FIO",
-    "Real Madrid": "RMA", "Barcelona": "BAR", "Atletico Madrid": "ATM",
-    "Girona": "GIR", "Athletic Bilbao": "ATH", "Real Sociedad": "RSO",
-    "Bayern Munich": "FCB", "Dortmund": "BVB", "Leverkusen": "B04", "RB Leipzig": "RBL",
-    "Paris SG": "PSG", "Marseille": "OM", "Lyon": "OL", "Monaco": "ASM", "Lille": "LOSC"
-}
 
 # --- DATI MODELLO (Gol, Angoli, Cartellini) ---
 @st.cache_data
@@ -78,87 +61,67 @@ def allena_modello(data):
     model.fit()
     return model
 
-# --- DATI GIOCATORI (StrikerAPI) ---
-# AGGIUNTO ttl=86400 (24 ore): memorizza i dati per un giorno intero, salvando i crediti!
+# --- FUNZIONI PER STRIKERAPI ---
+@st.cache_data(show_spinner=False, ttl=43200) # Cache di 12 ore per il calendario
+def get_calendario(api_key, lega_striker):
+    if not api_key: return "ERRORE: API Key mancante."
+    try:
+        client = Client(api_key=api_key)
+        schedule = client.get_schedule(league=lega_striker)
+        matches = []
+        for game in schedule.get("games", []):
+            matches.append({
+                "game_id": game.get("game_id"),
+                "home": game.get("home_team", {}).get("name", "N/D"),
+                "away": game.get("away_team", {}).get("name", "N/D"),
+                "date": game.get("scheduled_start", "N/D"),
+                "status": game.get("status", "N/D")
+            })
+        return pd.DataFrame(matches)
+    except Exception as e:
+        return f"ERRORE: {e}"
+
+# Cache di 24 ore per le previsioni dei giocatori
 @st.cache_data(show_spinner=False, ttl=86400) 
-def carica_stats_giocatori(api_key, lega_striker, stagione):
-    if not api_key:
-        return "ERRORE: Inserisci la tua API Key di StrikerAPI nella barra laterale."
+def get_player_shots_props(api_key, game_id, lega_striker):
+    if not api_key: return "ERRORE: API Key mancante."
     try:
         client = Client(api_key=api_key)
         
-        # Facciamo UNA SOLA chiamata (solo i tiri) per risparmiare crediti
-        leaders_shots = client.get_leaders(stat="shots", league=lega_striker, season=stagione, per90=True, limit=50)
-            
-        if not leaders_shots.get("leaders"):
-            return "L'API non ha restituito alcun leader per i tiri.", None
-
-        def parse_leaders(leaders_data):
-            data = []
-            items = leaders_data.get("leaders", []) if isinstance(leaders_data, dict) else leaders_data
-            for item in items:
-                if not isinstance(item, dict): continue
-                
-                p_name = "Sconosciuto"
-                if 'player_name' in item: p_name = item['player_name']
-                elif 'player' in item:
-                    if isinstance(item['player'], str): p_name = item['player']
-                    elif isinstance(item['player'], dict): p_name = item['player'].get('name', 'Sconosciuto')
-                elif 'name' in item: p_name = item['name']
-
-                t_name = "Sconosciuta"
-                if 'team_name' in item: t_name = item['team_name']
-                elif 'team' in item:
-                    if isinstance(item['team'], str): t_name = item['team']
-                    elif isinstance(item['team'], dict): t_name = item['team'].get('name', 'Sconosciuta')
-                elif 'team_code' in item: t_name = item['team_code']
-
-                val = item.get('value', 0)
-                if val is None: val = 0
-
-                data.append({'player_name': p_name, 'team_code': t_name, 'value': val})
-            return pd.DataFrame(data)
+        # Facciamo SOLO DUE chiamate per risparmiare: Tiri e Tiri in Porta
+        shots = client.get_prop_probabilities(game_id=game_id, market="player_shots", league=lega_striker)
+        shots_on_target = client.get_prop_probabilities(game_id=game_id, market="player_shots_on_target", league=lega_striker)
         
-        df_shots = parse_leaders(leaders_shots)
-        
-        if df_shots.empty:
-            return "L'API ha risposto ma i dati sono vuoti.", None
-
-        df_shots = df_shots.rename(columns={
-            'player_name': 'Giocatore',
-            'team_code': 'Codice Squadra',
-            'value': 'Tiri/90'
-        })
-        
-        # Aggiungiamo colonne vuote per i gol (per ora)
-        df_shots['Gol/90'] = 0.0
-        df_shots['Cartellini/90'] = 0.0 
-        
-        df_shots = df_shots[df_shots['Giocatore'] != "Sconosciuto"]
-        df_shots = df_shots[df_shots['Codice Squadra'] != "Sconosciuta"]
-        
-        return df_shots[['Giocatore', 'Codice Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']], leaders_shots
+        return {"shots": shots, "shots_on_target": shots_on_target}
     except APIError as e:
-        return f"ERRORE API: {e.message}", None
+        return f"ERRORE API: {e.message}"
     except Exception as e:
-        return f"ERRORE: {e}", None
+        return f"ERRORE: {e}"
 
-def filtra_giocatori(df, squadra_casa, squadra_trasferta):
-    if isinstance(df, str): return df
-    
-    codice_casa = squadre_to_codice.get(squadra_casa, squadra_casa)
-    codice_trasferta = squadre_to_codice.get(squadra_trasferta, squadra_trasferta)
-    
-    mask_casa = df['Codice Squadra'].str.contains(codice_casa, case=False, na=False)
-    mask_trasferta = df['Codice Squadra'].str.contains(codice_trasferta, case=False, na=False)
-    
-    df_filtrato = df[mask_casa | mask_trasferta].copy()
-    
-    if df_filtrato.empty:
-        codici_presenti = df['Codice Squadra'].unique().tolist()
-        return f"Nessun giocatore trovato. Cercavo i codici '{codice_casa}' e '{codice_trasferta}'. Codici presenti: {', '.join(codici_presenti[:15])}..."
+def estrai_probabilita(props_data, mercato_nome):
+    """Estrae la probabilità fair per la linea Over 0.5, se disponibile."""
+    risultati = []
+    if "props" not in props_data:
+        return pd.DataFrame()
         
-    return df_filtrato.sort_values(by='Tiri/90', ascending=False)
+    for prop in props_data["props"]:
+        # Cerchiamo la linea Over 0.5
+        for line in prop.get("lines", []):
+            if line.get("line") == 0.5: # Prendiamo solo Over 0.5
+                fair_prob = None
+                # Gestiamo sia se 'over' è un dizionario che un valore diretto
+                if isinstance(line.get("over"), dict):
+                    fair_prob = line["over"].get("fair_prob")
+                elif isinstance(line.get("over"), (int, float)):
+                    fair_prob = line["over"]
+                
+                if fair_prob is not None:
+                    risultati.append({
+                        "Giocatore": prop.get("player_name", "Sconosciuto"),
+                        "Squadra": prop.get("team_name", "Sconosciuta"),
+                        f"Prob. {mercato_nome} (Over 0.5)": f"{fair_prob:.1%}"
+                    })
+    return pd.DataFrame(risultati)
 
 # --- INTERFACCIA PRINCIPALE ---
 st.title(f"⚽ Pronostici Calcio Avanzati (Stagione {stagione_striker})")
@@ -168,130 +131,54 @@ with st.spinner("Caricamento dati e addestramento del modello..."):
     data = carica_dati_modello(codice_lega_fd, codice_football_data)
     model = allena_modello(data)
 
-squadre = sorted(data['HomeTeam'].unique())
-col1, col2 = st.columns(2)
-with col1:
-    casa = st.selectbox("Squadra in Casa", squadre)
-with col2:
-    trasferta = st.selectbox("Squadra in Trasferta", squadre, index=1 if len(squadre)>1 else 0)
+# --- SEZIONE CALENDARIO ---
+st.header("📅 Calendario Partite")
+if st.button("Carica Calendario (Costo: 2 crediti)"):
+    with st.spinner("Download calendario..."):
+        df_cal = get_calendario(api_key, nome_lega_striker)
+        if isinstance(df_cal, str):
+            st.error(df_cal)
+        else:
+            st.session_state.df_cal = df_cal
+            st.success("✅ Calendario caricato!")
 
-if "pred" not in st.session_state: st.session_state.pred = None
-if "match" not in st.session_state: st.session_state.match = None
-
-if st.button("Calcola Pronostico", type="primary"):
-    if casa == trasferta: 
-        st.error("Seleziona due squadre diverse!")
-    else:
-        st.session_state.pred = model.predict(casa, trasferta)
-        st.session_state.match = (casa, trasferta)
-
-if st.session_state.pred is not None:
-    pred = st.session_state.pred
-    casa_match, trasferta_match = st.session_state.match
+if "df_cal" in st.session_state and not isinstance(st.session_state.df_cal, str):
+    df_cal = st.session_state.df_cal
+    opzioni_partite = df_cal.apply(lambda row: f"{row['home']} vs {row['away']} ({row['date'][:10]})", axis=1).tolist()
     
-    st.header(f"{casa_match} vs {trasferta_match}")
+    partita_selezionata = st.selectbox("Seleziona una partita", opzioni_partite)
     
-    # Sezione 1: Mercati Base
-    st.subheader("1️⃣ Pronostico di Base")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Vittoria Casa (1)", f"{pred.home_win:.1%}")
-    c2.metric("Pareggio (X)", f"{pred.draw:.1%}")
-    c3.metric("Vittoria Trasferta (2)", f"{pred.away_win:.1%}")
-    c4, c5 = st.columns(2)
-    c4.metric("Over 2.5", f"{pred.total_goals('over', 2.5):.1%}")
-    c5.metric("Gol (BTTS Sì)", f"{pred.btts_yes:.1%}")
-    st.divider()
-    
-    # Sezione 2: Risultati Esatti
-    st.subheader("🎯 Risultati Esatti più probabili")
-    scores = []
-    for h in range(5):
-        for a in range(5):
-            prob = pred.exact_score(h, a)
-            scores.append({"Punteggio": f"{h}-{a}", "Probabilità": prob, "Quota Minima": 1/prob})
-    df_scores = pd.DataFrame(scores).sort_values(by="Probabilità", ascending=False).head(5)
-    styled_scores = df_scores.style.format({'Probabilità': '{:.1%}', 'Quota Minima': '{:.2f}'}).background_gradient(cmap="Greens", subset=['Probabilità'])
-    st.dataframe(styled_scores, use_container_width=True, hide_index=True)
-    p_top3 = df_scores['Probabilità'].head(3).sum()
-    st.info(f"💡 **Consiglio Multipla:** Probabilità totale dei primi 3: **{p_top3:.1%}** (Quota minima: {1/p_top3:.2f}).")
-    st.divider()
-    
-    # Sezione 3: Combo HT/FT
-    st.subheader("🔄 Combo: Esito 1° Tempo / Esito Finale")
-    lambda_home_ht = pred.home_goal_expectation * 0.45
-    lambda_away_ht = pred.away_goal_expectation * 0.45
-    lambda_home_st = pred.home_goal_expectation * 0.55
-    lambda_away_st = pred.away_goal_expectation * 0.55
-    combinazioni = []
-    nomi_esiti = {"1": "Casa", "X": "Pareggio", "2": "Trasferta"}
-    for h_ht in range(5):
-        for a_ht in range(5):
-            p_ht = poisson.pmf(h_ht, lambda_home_ht) * poisson.pmf(a_ht, lambda_away_ht)
-            if p_ht < 0.0001: continue
-            esito_ht = "1" if h_ht > a_ht else ("X" if h_ht == a_ht else "2")
-            for h_st in range(5):
-                for a_st in range(5):
-                    p_st = poisson.pmf(h_st, lambda_home_st) * poisson.pmf(a_st, lambda_away_st)
-                    if p_st < 0.0001: continue
-                    ft_h, ft_a = h_ht + h_st, a_ht + a_st
-                    esito_ft = "1" if ft_h > ft_a else ("X" if ft_h == ft_a else "2")
-                    combinazioni.append({"Combo": f"{esito_ht}/{esito_ft}", "Probabilità": p_ht * p_st})
-    df_combo = pd.DataFrame(combinazioni).groupby("Combo")["Probabilità"].sum().reset_index().sort_values(by="Probabilità", ascending=False)
-    df_combo["Quota Minima"] = 1 / df_combo["Probabilità"]
-    df_combo["Significato"] = df_combo["Combo"].apply(lambda x: f"1°T: {nomi_esiti[x.split('/')[0]]} -> Finale: {nomi_esiti[x.split('/')[1]]}")
-    styled_combo = df_combo[["Combo", "Significato", "Probabilità", "Quota Minima"]].style.format({'Probabilità': '{:.1%}', 'Quota Minima': '{:.2f}'}).background_gradient(cmap="Oranges", subset=['Probabilità'])
-    st.dataframe(styled_combo, use_container_width=True, hide_index=True)
-    st.divider()
-    
-    # Sezione 4: Angoli e Cartellini
-    col_angoli, col_cards = st.columns(2)
-    with col_angoli:
-        st.subheader("🚩 Angoli")
-        avg_home_c = data[data['HomeTeam'] == casa_match]['HC'].replace(0, np.nan).mean()
-        avg_away_c = data[data['AwayTeam'] == trasferta_match]['AC'].replace(0, np.nan).mean()
-        if pd.isna(avg_home_c): avg_home_c = 5.5
-        if pd.isna(avg_away_c): avg_away_c = 5.0
-        lambda_c = avg_home_c + avg_away_c
-        p_over_95 = 1 - poisson.cdf(9, lambda_c)
-        p_over_105 = 1 - poisson.cdf(10, lambda_c)
-        st.metric("Over 9.5", f"{p_over_95:.1%}", help=f"Quota: {1/p_over_95:.2f}")
-        st.metric("Over 10.5", f"{p_over_105:.1%}", help=f"Quota: {1/p_over_105:.2f}")
-    with col_cards:
-        st.subheader("🟨 Cartellini")
-        avg_home_cd = data[data['HomeTeam'] == casa_match]['HY'].replace(0, np.nan).mean()
-        avg_away_cd = data[data['AwayTeam'] == trasferta_match]['AY'].replace(0, np.nan).mean()
-        if pd.isna(avg_home_cd): avg_home_cd = 1.8
-        if pd.isna(avg_away_cd): avg_away_cd = 2.0
-        lambda_cd = avg_home_cd + avg_away_cd
-        p_over_35 = 1 - poisson.cdf(3, lambda_cd)
-        p_over_45 = 1 - poisson.cdf(4, lambda_cd)
-        st.metric("Over 3.5", f"{p_over_35:.1%}", help=f"Quota: {1/p_over_35:.2f}")
-        st.metric("Over 4.5", f"{p_over_45:.1%}", help=f"Quota: {1/p_over_45:.2f}")
-    st.divider()
-    
-    # Sezione 5: Mercati Giocatori (StrikerAPI)
-    st.subheader(f"👤 Mercati Giocatori (StrikerAPI - Stagione {stagione_striker})")
-    if st.button("Carica Statistiche Giocatori"):
-        with st.spinner(f"Download dati {campionato} da StrikerAPI..."):
-            result = carica_stats_giocatori(api_key, nome_lega_striker, stagione_striker)
-            
-            if isinstance(result, tuple):
-                df_stats, raw_json = result
+    if partita_selezionata:
+        idx = opzioni_partite.index(partita_selezionata)
+        game_id = df_cal.iloc[idx]['game_id']
+        
+        st.info(f"Partita selezionata: **{partita_selezionata}** (ID: {game_id})")
+        
+        # --- SEZIONE PREVISIONI GIOCATORI ---
+        st.header("👤 Probabilità Tiri e Tiri in Porta")
+        st.write("Clicca per caricare le probabilità esatte per questa partita (Costo: 20 crediti). I dati vengono salvati in memoria per 24 ore.")
+        
+        if st.button("Carica Probabilità Tiri (Costo: 20 crediti)"):
+            with st.spinner("Download dati da StrikerAPI..."):
+                props = get_player_shots_props(api_key, game_id, nome_lega_striker)
                 
-                if isinstance(df_stats, str):
-                    st.error(df_stats)
+                if isinstance(props, str):
+                    st.error(props)
                 else:
-                    df_filtrato = filtra_giocatori(df_stats, casa_match, trasferta_match)
-                    
-                    if isinstance(df_filtrato, str):
-                        st.error(df_filtrato)
+                    # Tabella Tiri Totali
+                    st.subheader("🎯 Tiri Totali (Over 0.5)")
+                    df_tiri = estrai_probabilita(props.get("shots", {}), "Tiro")
+                    if not df_tiri.empty:
+                        st.dataframe(df_tiri.sort_values(by="Prob. Tiro (Over 0.5)", ascending=False), use_container_width=True, hide_index=True)
                     else:
-                        st.success("✅ Dati caricati con successo!")
-                        df_filtrato = df_filtrato.rename(columns={'Codice Squadra': 'Squadra (Codice)'})
-                        st.dataframe(df_filtrato, use_container_width=True, hide_index=True)
-                        
-                # Il pannello JSON rimane per sicurezza
-                with st.expander("🔍 Mostra JSON grezzo (Debug)"):
-                    st.json(raw_json)
-            else:
-                st.error(result)
+                        st.warning("Nessun dato sui tiri trovato per questa partita.")
+                    
+                    st.divider()
+                    
+                    # Tabella Tiri in Porta
+                    st.subheader("🎯 Tiri in Porta (Over 0.5)")
+                    df_tiri_porta = estrai_probabilita(props.get("shots_on_target", {}), "Tiro in Porta")
+                    if not df_tiri_porta.empty:
+                        st.dataframe(df_tiri_porta.sort_values(by="Prob. Tiro in Porta (Over 0.5)", ascending=False), use_container_width=True, hide_index=True)
+                    else:
+                        st.warning("Nessun dato sui tiri in porta trovato per questa partita.")
