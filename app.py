@@ -19,14 +19,12 @@ st.sidebar.header("⚙️ Impostazioni API")
 api_key = st.sidebar.text_input("StrikerAPI Key", type="password", help="Inserisci la chiave gratuita di StrikerAPI.")
 st.sidebar.info("Se non hai la chiave, registrati su strikerapi.com/signup (500 crediti gratis).")
 
-# --- BARRA LATERALE (CAMPIONATO) ---
 st.sidebar.header("🏆 Campionato")
 campionato = st.sidebar.selectbox(
     "Scegli il campionato", 
     ["Premier League", "Serie A", "La Liga", "Bundesliga", "Ligue 1"]
 )
 
-# QUI LA CORREZIONE DEFINITIVA: "soccer" per la Premier League
 mappa_campionati = {
     "Premier League": {"fd": "E0", "striker": "soccer"}, 
     "Serie A": {"fd": "I1", "striker": "seriea"},
@@ -46,16 +44,21 @@ def carica_dati_modello(lega_fd, stagione_codice):
     try:
         df_corrente = pd.read_csv(url_corrente)
         df_precedente = pd.read_csv(url_precedente)
+        # Riempiamo i buchi con 0 prima di unire
+        df_corrente = df_corrente.fillna(0)
+        df_precedente = df_precedente.fillna(0)
         data = pd.concat([df_precedente, df_corrente], ignore_index=True)
     except:
-        data = pd.read_csv(url_precedente)
-    return data.dropna(subset=["FTHG", "FTAG", "HC", "AC", "HY", "AY"])
+        data = pd.read_csv(url_precedente).fillna(0)
+    return data
 
 @st.cache_resource
 def allena_modello(data):
+    # Filtriamo solo le partite con gol validi
+    df_pulito = data.dropna(subset=["FTHG", "FTAG"])
     model = pb.models.DixonColesGoalModel(
-        goals_home=data["FTHG"], goals_away=data["FTAG"],
-        teams_home=data["HomeTeam"], teams_away=data["AwayTeam"],
+        goals_home=df_pulito["FTHG"], goals_away=df_pulito["FTAG"],
+        teams_home=df_pulito["HomeTeam"], teams_away=df_pulito["AwayTeam"],
     )
     model.fit()
     return model
@@ -68,18 +71,30 @@ def carica_stats_giocatori(api_key, lega_striker):
     try:
         client = Client(api_key=api_key)
         
-        # Otteniamo i leader per tiri e gol
         leaders_shots = client.get_leaders(stat="shots", league=lega_striker, per90=True, limit=50)
         leaders_goals = client.get_leaders(stat="goals", league=lega_striker, per90=True, limit=50)
         
-        # Convertiamo in DataFrame
-        df_shots = pd.DataFrame(leaders_shots["leaders"])
-        df_goals = pd.DataFrame(leaders_goals["leaders"])
+        # Funzione robusta per estrarre i dati, indipendentemente dalla struttura JSON
+        def parse_leaders(leaders_data):
+            data = []
+            for item in leaders_data.get("leaders", []):
+                # Proviamo varie combinazioni di nomi di chiavi
+                p_name = item.get('player_name') or (item.get('player') if isinstance(item.get('player'), str) else item.get('player', {}).get('name')) or "Sconosciuto"
+                t_name = item.get('team_name') or (item.get('team') if isinstance(item.get('team'), str) else item.get('team', {}).get('name')) or "Sconosciuta"
+                val = item.get('value', 0)
+                data.append({'player_name': p_name, 'team_name': t_name, 'value': val})
+            return pd.DataFrame(data)
         
+        df_shots = parse_leaders(leaders_shots)
+        df_goals = parse_leaders(leaders_goals)
+        
+        # Se uno dei due è vuoto, gestiamo
+        if df_shots.empty or df_goals.empty:
+            return "Dati non sufficienti restituiti da StrikerAPI per questa lega."
+
         # Uniamo i due DataFrame
         df_merged = pd.merge(
-            df_shots[['player_name', 'team_name', 'value']],
-            df_goals[['player_name', 'team_name', 'value']],
+            df_shots, df_goals,
             on=['player_name', 'team_name'],
             how='outer',
             suffixes=('_shots', '_goals')
@@ -92,7 +107,7 @@ def carica_stats_giocatori(api_key, lega_striker):
             'value_goals': 'Gol/90'
         })
         
-        df_merged['Cartellini/90'] = 0.0 # Non disponibile nei leader gratuiti
+        df_merged['Cartellini/90'] = 0.0 
         
         return df_merged[['Giocatore', 'Squadra', 'Tiri/90', 'Gol/90', 'Cartellini/90']]
     except APIError as e:
@@ -202,12 +217,17 @@ if st.session_state.pred is not None:
     st.dataframe(styled_combo, use_container_width=True, hide_index=True)
     st.divider()
     
-    # Sezione 4: Angoli e Cartellini
+    # Sezione 4: Angoli e Cartellini (con gestione dei valori mancanti)
     col_angoli, col_cards = st.columns(2)
     with col_angoli:
         st.subheader("🚩 Angoli")
-        avg_home_c = data[data['HomeTeam'] == casa_match]['HC'].mean()
-        avg_away_c = data[data['AwayTeam'] == trasferta_match]['AC'].mean()
+        # Calcolo sicuro delle medie, con fallback se i dati sono 0 o NaN
+        avg_home_c = data[data['HomeTeam'] == casa_match]['HC'].replace(0, np.nan).mean()
+        avg_away_c = data[data['AwayTeam'] == trasferta_match]['AC'].replace(0, np.nan).mean()
+        
+        if pd.isna(avg_home_c): avg_home_c = 5.5
+        if pd.isna(avg_away_c): avg_away_c = 5.0
+        
         lambda_c = avg_home_c + avg_away_c
         p_over_95 = 1 - poisson.cdf(9, lambda_c)
         p_over_105 = 1 - poisson.cdf(10, lambda_c)
@@ -215,8 +235,12 @@ if st.session_state.pred is not None:
         st.metric("Over 10.5", f"{p_over_105:.1%}", help=f"Quota: {1/p_over_105:.2f}")
     with col_cards:
         st.subheader("🟨 Cartellini")
-        avg_home_cd = data[data['HomeTeam'] == casa_match]['HY'].mean()
-        avg_away_cd = data[data['AwayTeam'] == trasferta_match]['AY'].mean()
+        avg_home_cd = data[data['HomeTeam'] == casa_match]['HY'].replace(0, np.nan).mean()
+        avg_away_cd = data[data['AwayTeam'] == trasferta_match]['AY'].replace(0, np.nan).mean()
+        
+        if pd.isna(avg_home_cd): avg_home_cd = 1.8
+        if pd.isna(avg_away_cd): avg_away_cd = 2.0
+        
         lambda_cd = avg_home_cd + avg_away_cd
         p_over_35 = 1 - poisson.cdf(3, lambda_cd)
         p_over_45 = 1 - poisson.cdf(4, lambda_cd)
