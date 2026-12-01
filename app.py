@@ -15,10 +15,10 @@ browser_launcher.override_driver_dir(DRIVER_DIR)
 # Ora possiamo importare soccerdata in sicurezza
 import soccerdata as sd
 
-# --- CALCOLO DINAMICO DELLA STAGIONE (Siamo nel 2026) ---
+# --- CALCOLO DINAMICO DELLA STAGIONE ---
 anno_corrente = datetime.now().year
 anno_inizio_stagione = anno_corrente if datetime.now().month >= 7 else anno_corrente - 1
-stagione_sofascore = str(anno_inizio_stagione) # Sofascore usa l'anno di inizio
+stagione_sofascore = str(anno_inizio_stagione)
 codice_football_data = f"{str(anno_inizio_stagione)[-2:]}{str(anno_inizio_stagione+1)[-2:]}"
 
 st.set_page_config(page_title="Calcio Betting Model 2026", page_icon="⚽", layout="wide")
@@ -30,13 +30,13 @@ campionato = st.sidebar.selectbox(
     ["Premier League", "Serie A", "La Liga", "Bundesliga", "Ligue 1"]
 )
 
-# Mappatura per Sofascore (i nomi sono generalmente standard)
+# QUI LA CORREZIONE: I nomi per Sofascore devono essere quelli ufficiali lunghi
 mappa_campionati = {
-    "Premier League": {"fd": "E0", "sofascore": "Premier League"},
-    "Serie A": {"fd": "I1", "sofascore": "Serie A"},
-    "La Liga": {"fd": "SP1", "sofascore": "La Liga"},
-    "Bundesliga": {"fd": "D1", "sofascore": "Bundesliga"},
-    "Ligue 1": {"fd": "F1", "sofascore": "Ligue 1"}
+    "Premier League": {"fd": "E0", "sofascore": "ENG-Premier League"},
+    "Serie A": {"fd": "I1", "sofascore": "ITA-Serie A"},
+    "La Liga": {"fd": "SP1", "sofascore": "ESP-La Liga"},
+    "Bundesliga": {"fd": "D1", "sofascore": "GER-Bundesliga"},
+    "Ligue 1": {"fd": "F1", "sofascore": "FRA-Ligue 1"}
 }
 codice_lega_fd = mappa_campionati[campionato]["fd"]
 nome_lega_sofascore = mappa_campionati[campionato]["sofascore"]
@@ -68,19 +68,16 @@ def allena_modello(data):
 @st.cache_data(show_spinner=False)
 def carica_stats_giocatori(lega_sofascore, stagione):
     try:
-        # Usiamo Sofascore, che non ha i problemi di TLS di Understat
         sofascore = sd.Sofascore(leagues=lega_sofascore, seasons=stagione)
         
-        # Sofascore fornisce le statistiche dei giocatori
         df_players = sofascore.read_player_season_stats()
         
-        # Adattiamo i nomi delle colonne (Sofascore usa nomi leggermente diversi)
-        # Le colonne tipiche sono: 'player', 'team', 'goals', 'shots', 'minutes', 'yellowCards'
+        # Adattiamo i nomi delle colonne di Sofascore
         df_players = df_players.rename(columns={
             'player': 'Giocatore',
             'team': 'Squadra',
             'goals': 'Gol',
-            'shots': 'Tiri Totali',
+            'shotsTotal': 'Tiri Totali', # Sofascore usa shotsTotal
             'minutesPlayed': 'Minuti',
             'yellowCards': 'Cartellini'
         }).fillna(0)
@@ -98,7 +95,7 @@ def carica_stats_giocatori(lega_sofascore, stagione):
 def filtra_giocatori(df, squadra_casa, squadra_trasferta):
     if isinstance(df, str): return df
     
-    # Mappatura standard per Sofascore (spesso i nomi coincidono)
+    # Mappatura per far coincidere i nomi di football-data con quelli di Sofascore
     mappatura = {
         "Man United": "Manchester United", "Man City": "Manchester City",
         "Nott'm Forest": "Nottingham Forest", "Sheffield United": "Sheffield United",
@@ -223,7 +220,7 @@ if st.session_state.pred is not None:
     # Sezione 5: Mercati Giocatori (Sofascore)
     st.subheader(f"👤 Mercati Giocatori (Dati Stagione {stagione_sofascore} da Sofascore)")
     if st.button("Carica Statistiche Giocatori"):
-        with st.spinner(f"Download dati {campionato} {stagione_sofascore} da Sofascore..."):
+        with st.spinner(f"Download dati {campionato} {stagione_sofascore} da Sofascore... (la prima volta può richiedere 1-2 minuti)"):
             df_stats = carica_stats_giocatori(nome_lega_sofascore, stagione_sofascore)
             df_filtrato = filtra_giocatori(df_stats, casa_match, trasferta_match)
             
