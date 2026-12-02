@@ -39,22 +39,6 @@ mappa_campionati = {
 codice_lega_fd = mappa_campionati[campionato]["fd"]
 nome_lega_striker = mappa_campionati[campionato]["striker"]
 
-# --- TRADUTTORE NOMI SQUADRE -> CODICI STRIKERAPI ---
-squadre_to_codice = {
-    "Arsenal": "ARS", "Aston Villa": "AVL", "Bournemouth": "BOU", "Brentford": "BRE",
-    "Brighton": "BHA", "Chelsea": "CHE", "Crystal Palace": "CRY", "Everton": "EVE",
-    "Fulham": "FUL", "Liverpool": "LIV", "Luton": "LUT", "Man City": "MCI",
-    "Man United": "MUN", "Newcastle": "NEW", "Nott'm Forest": "NFO", 
-    "Sheffield United": "SHU", "Tottenham": "TOT", "West Ham": "WHU", 
-    "Wolves": "WOL", "Burnley": "BUR",
-    "Inter": "INT", "Milan": "MIL", "Juventus": "JUV", "Napoli": "NAP",
-    "Roma": "ROM", "Lazio": "LAZ", "Atalanta": "ATA", "Fiorentina": "FIO",
-    "Real Madrid": "RMA", "Barcelona": "BAR", "Atletico Madrid": "ATM",
-    "Girona": "GIR", "Athletic Bilbao": "ATH", "Real Sociedad": "RSO",
-    "Bayern Munich": "FCB", "Dortmund": "BVB", "Leverkusen": "B04", "RB Leipzig": "RBL",
-    "Paris SG": "PSG", "Marseille": "OM", "Lyon": "OL", "Monaco": "ASM", "Lille": "LOSC"
-}
-
 # --- FUNZIONI DI SUPPORTO ---
 BASE_URL = "https://www.football-data.co.uk"
 UA = {"User-Agent": "Mozilla/5.0"}
@@ -80,18 +64,6 @@ def _leggi_csv(url):
 def normalizza_nome(nome):
     nome = unicodedata.normalize("NFKD", str(nome)).encode("ascii", "ignore").decode().lower()
     return re.sub(r"[^a-z0-9 ]", " ", nome).strip()
-
-def match_nomi(nome_fd, lista_nomi_striker):
-    nome_fd_norm = normalizza_nome(nome_fd)
-    migliore, punteggio_max = nome_fd, 0.0
-    for nome_s in lista_nomi_striker:
-        nome_s_norm = normalizza_nome(nome_s)
-        punteggio = difflib.SequenceMatcher(None, nome_fd_norm, nome_s_norm).ratio()
-        if nome_fd_norm in nome_s_norm or nome_s_norm in nome_fd_norm:
-            punteggio += 0.2 
-        if punteggio > punteggio_max:
-            migliore, punteggio_max = nome_s, punteggio
-    return migliore
 
 # --- DOWNLOAD DATI GRATUITI ---
 @st.cache_data(ttl=3600)
@@ -126,36 +98,42 @@ def allena_modello(data_giocate):
     model.fit()
     return model
 
-# --- FUNZIONI STRIKERAPI (CORRETTE) ---
+# --- FUNZIONE STRIKERAPI UNIVERSALE (A PROVA DI BOMBA) ---
 @st.cache_data(show_spinner=False, ttl=3600) 
 def get_striker_schedule(api_key, lega_striker):
-    if not api_key: return "ERRORE: API Key mancante."
+    if not api_key: return "ERRORE: API Key mancante.", None
     
     client = Client(api_key=api_key)
     try:
-        # RIMOSSO season="2025" perché non supportato
         schedule = client.get_schedule(league=lega_striker)
-        mappatura = {}
+        partite = []
         for game in schedule.get("games", []):
-            home = game.get("home_team", {}).get("name", "")
-            away = game.get("away_team", {}).get("name", "")
-            gid = game.get("game_id")
-            if home and away and gid:
-                mappatura[f"{home}_{away}"] = gid
-        
-        if not mappatura:
-            return f"Nessuna partita trovata per {lega_striker}. Risposta API: {str(schedule)[:100]}..."
+            # Estraiamo i nomi in tutti i modi possibili
+            h = game.get("home_team", {}).get("name") if isinstance(game.get("home_team"), dict) else game.get("home_team")
+            a = game.get("away_team", {}).get("name") if isinstance(game.get("away_team"), dict) else game.get("away_team")
             
-        return mappatura
+            if not h: h = game.get("home", "Sconosciuta")
+            if not a: a = game.get("away", "Sconosciuta")
+            
+            partite.append({
+                "game_id": game.get("game_id"),
+                "Casa": h,
+                "Trasferta": a,
+                "Data": game.get("date")
+            })
+            
+        df_partite = pd.DataFrame(partite)
+        if df_partite.empty:
+            return "Nessuna partita trovata per questa lega.", None
+        return df_partite, None
     except Exception as e:
-        return f"ERRORE API SCHEDULE: {str(e)}"
+        return f"ERRORE API: {str(e)}", None
 
 @st.cache_data(show_spinner=False, ttl=86400) 
 def get_player_shots_props(api_key, game_id, lega_striker):
     if not api_key: return "ERRORE: API Key mancante."
     try:
         client = Client(api_key=api_key)
-        # RIMOSSO season="2025" perché non supportato
         shots = client.get_prop_probabilities(game_id=game_id, market="player_shots", league=lega_striker)
         shots_on_target = client.get_prop_probabilities(game_id=game_id, market="player_shots_on_target", league=lega_striker)
         return {"shots": shots, "shots_on_target": shots_on_target}
@@ -230,29 +208,23 @@ else:
         st.header("👤 Probabilità Tiri e Tiri in Porta")
         
         if st.button("Carica Probabilità Giocatori (Costo: 20 crediti)"):
-            with st.spinner("Ricerca ID partita su StrikerAPI e download dati..."):
-                mappa_game_id = get_striker_schedule(api_key, nome_lega_striker)
+            with st.spinner("Ricerca ID partita su StrikerAPI..."):
+                df_striker, errore = get_striker_schedule(api_key, nome_lega_striker)
                 
-                if isinstance(mappa_game_id, str):
-                    st.error(mappa_game_id)
-                else:
-                    chiavi_striker = list(mappa_game_id.keys())
+                if errore:
+                    st.error(errore)
+                elif df_striker is not None:
+                    # Cerchiamo la partita usando i nomi
+                    mask_casa = df_striker['Casa'].str.contains(casa_match.split()[0], case=False, na=False)
+                    mask_trasf = df_striker['Trasferta'].str.contains(trasferta_match.split()[0], case=False, na=False)
                     
-                    nome_casa_striker = match_nomi(casa_match, [k.split('_')[0] for k in chiavi_striker])
-                    nome_trasf_striker = match_nomi(trasferta_match, [k.split('_')[1] for k in chiavi_striker])
+                    riga_trovata = df_striker[mask_casa & mask_trasf]
                     
-                    chiave_cercata = f"{nome_casa_striker}_{nome_trasf_striker}"
-                    game_id = mappa_game_id.get(chiave_cercata)
-                    
-                    if not game_id:
-                        cod_casa = squadre_to_codice.get(casa_match, casa_match)
-                        cod_trasf = squadre_to_codice.get(trasferta_match, trasferta_match)
-                        chiave_codici = f"{cod_casa}_{cod_trasf}"
-                        game_id = mappa_game_id.get(chiave_codici)
-                        
-                    if not game_id:
-                        st.error(f"Partita non trovata su StrikerAPI. (Cercato: {chiave_cercata} o {cod_casa}_{cod_trasf}). Prova a controllare se l'API ha nomi diversi.")
+                    if riga_trovata.empty:
+                        st.warning(f"Partita {casa_match} vs {trasferta_match} non trovata nei prossimi 7 giorni su StrikerAPI. Ecco le partite disponibili:")
+                        st.dataframe(df_striker, use_container_width=True, hide_index=True)
                     else:
+                        game_id = riga_trovata.iloc[0]['game_id']
                         st.success(f"✅ ID partita trovato: {game_id}. Scaricamento dati...")
                         
                         props = get_player_shots_props(api_key, game_id, nome_lega_striker)
