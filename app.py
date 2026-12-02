@@ -3,7 +3,7 @@ import pandas as pd
 import penaltyblog as pb
 import numpy as np
 from scipy.stats import poisson
-from datetime import datetime, timedelta
+from datetime import datetime
 from strikerapi import Client, APIError
 import requests
 import io
@@ -14,7 +14,6 @@ import time
 
 # --- CALCOLO DINAMICO DELLA STAGIONE ---
 anno_corrente = datetime.now().year
-stagione_striker = "2025" 
 codice_football_data = f"{str(anno_corrente)[-2:]}{str(anno_corrente+1)[-2:]}"
 
 st.set_page_config(page_title="Calcio Betting Model 2026", page_icon="⚽", layout="wide")
@@ -127,16 +126,15 @@ def allena_modello(data_giocate):
     model.fit()
     return model
 
-# --- FUNZIONI STRIKERAPI ---
-# Abbassata la cache a 1 ora e rimosso il try/except che nascondeva l'errore
+# --- FUNZIONI STRIKERAPI (CORRETTE) ---
 @st.cache_data(show_spinner=False, ttl=3600) 
 def get_striker_schedule(api_key, lega_striker):
     if not api_key: return "ERRORE: API Key mancante."
     
     client = Client(api_key=api_key)
     try:
-        # AGGIUNTO season="2025"
-        schedule = client.get_schedule(league=lega_striker, season="2025")
+        # RIMOSSO season="2025" perché non supportato
+        schedule = client.get_schedule(league=lega_striker)
         mappatura = {}
         for game in schedule.get("games", []):
             home = game.get("home_team", {}).get("name", "")
@@ -157,8 +155,9 @@ def get_player_shots_props(api_key, game_id, lega_striker):
     if not api_key: return "ERRORE: API Key mancante."
     try:
         client = Client(api_key=api_key)
-        shots = client.get_prop_probabilities(game_id=game_id, market="player_shots", league=lega_striker, season="2025")
-        shots_on_target = client.get_prop_probabilities(game_id=game_id, market="player_shots_on_target", league=lega_striker, season="2025")
+        # RIMOSSO season="2025" perché non supportato
+        shots = client.get_prop_probabilities(game_id=game_id, market="player_shots", league=lega_striker)
+        shots_on_target = client.get_prop_probabilities(game_id=game_id, market="player_shots_on_target", league=lega_striker)
         return {"shots": shots, "shots_on_target": shots_on_target}
     except APIError as e:
         return f"ERRORE API: {e.message}"
