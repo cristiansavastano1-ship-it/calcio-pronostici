@@ -2,14 +2,11 @@ import streamlit as st
 import pandas as pd
 import penaltyblog as pb
 import numpy as np
-from scipy.stats import poisson
 from datetime import datetime
 from strikerapi import Client, APIError
 import requests
 import io
-import difflib
-import re
-import unicodedata
+import json
 import time
 
 # --- CALCOLO DINAMICO DELLA STAGIONE ---
@@ -61,9 +58,17 @@ def _leggi_csv(url):
         time.sleep(2)
     return None, "Errore"
 
-def normalizza_nome(nome):
-    nome = unicodedata.normalize("NFKD", str(nome)).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9 ]", " ", nome).strip()
+def estrai_nome_team(team_obj):
+    """Estrae il nome della squadra dal formato JSON annidato di StrikerAPI"""
+    if isinstance(team_obj, dict):
+        return team_obj.get("name", "Sconosciuta")
+    elif isinstance(team_obj, str):
+        try:
+            # Se è una stringa JSON, la convertiamo in dizionario e prendiamo il nome
+            return json.loads(team_obj).get("name", team_obj)
+        except:
+            return team_obj
+    return "Sconosciuta"
 
 # --- DOWNLOAD DATI GRATUITI ---
 @st.cache_data(ttl=3600)
@@ -98,7 +103,7 @@ def allena_modello(data_giocate):
     model.fit()
     return model
 
-# --- FUNZIONE STRIKERAPI UNIVERSALE (A PROVA DI BOMBA) ---
+# --- FUNZIONE STRIKERAPI CON "APRISCATOLE" ---
 @st.cache_data(show_spinner=False, ttl=3600) 
 def get_striker_schedule(api_key, lega_striker):
     if not api_key: return "ERRORE: API Key mancante.", None
@@ -108,12 +113,9 @@ def get_striker_schedule(api_key, lega_striker):
         schedule = client.get_schedule(league=lega_striker)
         partite = []
         for game in schedule.get("games", []):
-            # Estraiamo i nomi in tutti i modi possibili
-            h = game.get("home_team", {}).get("name") if isinstance(game.get("home_team"), dict) else game.get("home_team")
-            a = game.get("away_team", {}).get("name") if isinstance(game.get("away_team"), dict) else game.get("away_team")
-            
-            if not h: h = game.get("home", "Sconosciuta")
-            if not a: a = game.get("away", "Sconosciuta")
+            # Usiamo la funzione apriscatole per estrarre i nomi puliti
+            h = estrai_nome_team(game.get("home_team"))
+            a = estrai_nome_team(game.get("away_team"))
             
             partite.append({
                 "game_id": game.get("game_id"),
@@ -124,7 +126,7 @@ def get_striker_schedule(api_key, lega_striker):
             
         df_partite = pd.DataFrame(partite)
         if df_partite.empty:
-            return "Nessuna partita trovata per questa lega.", None
+            return "Nessuna partita trovata.", None
         return df_partite, None
     except Exception as e:
         return f"ERRORE API: {str(e)}", None
@@ -214,15 +216,14 @@ else:
                 if errore:
                     st.error(errore)
                 elif df_striker is not None:
-                    # Cerchiamo la partita usando i nomi
-                    mask_casa = df_striker['Casa'].str.contains(casa_match.split()[0], case=False, na=False)
-                    mask_trasf = df_striker['Trasferta'].str.contains(trasferta_match.split()[0], case=False, na=False)
+                    # Facciamo il match usando i nomi puliti
+                    mask_casa = df_striker['Casa'].str.contains(casa_match, case=False, na=False)
+                    mask_trasf = df_striker['Trasferta'].str.contains(trasferta_match, case=False, na=False)
                     
                     riga_trovata = df_striker[mask_casa & mask_trasf]
                     
                     if riga_trovata.empty:
-                        st.warning(f"Partita {casa_match} vs {trasferta_match} non trovata nei prossimi 7 giorni su StrikerAPI. Ecco le partite disponibili:")
-                        st.dataframe(df_striker, use_container_width=True, hide_index=True)
+                        st.warning(f"Partita {casa_match} vs {trasferta_match} non trovata nei prossimi 7 giorni su StrikerAPI.")
                     else:
                         game_id = riga_trovata.iloc[0]['game_id']
                         st.success(f"✅ ID partita trovato: {game_id}. Scaricamento dati...")
